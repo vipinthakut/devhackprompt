@@ -34,7 +34,7 @@ import {
   updateDoc,
   where,
 } from "firebase/firestore";
-import { auth, db } from "@/lib/firebase";
+import { auth, db, isFirebaseConfigured } from "@/lib/firebase";
 import {
   checkRateLimit,
   generateSecureTicketCode,
@@ -187,6 +187,24 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 const SESSION_PHONE_KEY = "pc-citizen-session-phone";
+const FIREBASE_UNAVAILABLE_MESSAGE =
+  "Firebase Authentication is not configured in this environment. Add your NEXT_PUBLIC_FIREBASE_* values to .env.local and restart the server.";
+
+function requireAuth() {
+  if (!auth || !isFirebaseConfigured) {
+    throw new Error(FIREBASE_UNAVAILABLE_MESSAGE);
+  }
+  return auth;
+}
+
+function requireDb() {
+  if (!db) {
+    throw new Error(
+      "Cloud database is not configured in this environment. Add your NEXT_PUBLIC_FIREBASE_* values to .env.local and restart the server."
+    );
+  }
+  return db;
+}
 
 declare global {
   interface Window {
@@ -235,7 +253,11 @@ function formatAuthError(err: unknown): string {
     case "auth/network-request-failed":
       return "Network error while contacting verification service. Check your connection.";
     default:
-      if (err instanceof Error && !/firebase|firestore/i.test(err.message)) {
+      if (
+        err instanceof Error &&
+        (err.message === FIREBASE_UNAVAILABLE_MESSAGE ||
+          !/firebase|firestore/i.test(err.message))
+      ) {
         return err.message;
       }
       return "Unable to verify your account right now. Please try again.";
@@ -450,7 +472,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const ensureRecaptchaVerifier = useCallback(
     async (recaptchaContainerId: string): Promise<RecaptchaVerifier> => {
-      auth.useDeviceLanguage();
+      const activeAuth = requireAuth();
+      activeAuth.useDeviceLanguage();
 
       const host = document.getElementById(recaptchaContainerId);
       if (!host) {
@@ -467,7 +490,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const freshEl = document.createElement("div");
       host.appendChild(freshEl);
 
-      const verifier = new RecaptchaVerifier(auth, freshEl, {
+      const verifier = new RecaptchaVerifier(activeAuth, freshEl, {
         size: "invisible",
         callback: () => {
           // reCAPTCHA solved; signInWithPhoneNumber proceeds
@@ -488,6 +511,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (next.phoneNumber) {
       writeSessionPhone(next.uid, next.phoneNumber);
     }
+    if (!db) return;
     const userRef = doc(db, "users", next.uid);
     try {
       const existing = await getDoc(userRef);
@@ -556,6 +580,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setProfile(fallbackProfile);
       setLoadingAuth(false);
 
+      if (!db) return;
       try {
         const snap = await getDoc(doc(db, "users", signedUser.uid));
         if (snap.exists()) {
@@ -753,9 +778,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
+      const activeAuth = requireAuth();
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: "select_account" });
-      const result = await signInWithPopup(auth, provider);
+      const result = await signInWithPopup(activeAuth, provider);
       const signedInUser = result.user;
       const existingPhone =
         signedInUser.phoneNumber || readSessionPhone(signedInUser.uid) || "";
@@ -851,9 +877,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       try {
+        const activeAuth = requireAuth();
         const appVerifier = await ensureRecaptchaVerifier(recaptchaContainerId);
         const confirmationResult = await signInWithPhoneNumber(
-          auth,
+          activeAuth,
           cleanPhone,
           appVerifier
         );
@@ -926,7 +953,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [clearRecaptcha]);
 
   const logout = useCallback(async () => {
-    await signOut(auth);
+    if (auth) {
+      await signOut(auth);
+    }
     clearSessionPhone();
     setProfile(null);
     setComplaints([]);
@@ -990,7 +1019,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const safeEmail = sanitizeText(profile.email, 160);
 
       try {
-        await addDoc(collection(db, "complaints"), {
+        const activeDb = requireDb();
+        await addDoc(collection(activeDb, "complaints"), {
           ticketCode,
           userId: user.uid,
           reporterName: safeName,
@@ -1049,7 +1079,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         300
       );
       try {
-        await updateDoc(doc(db, "complaints", complaintId), {
+        const activeDb = requireDb();
+        await updateDoc(doc(activeDb, "complaints", complaintId), {
           status: "Resolved",
           closingRemark: safeRemark,
           updatedAt: serverTimestamp(),
@@ -1066,7 +1097,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!isOfficer) {
         throw new Error("Only the authorized Officer can delete complaints.");
       }
-      await deleteDoc(doc(db, "complaints", complaintId));
+      const activeDb = requireDb();
+      await deleteDoc(doc(activeDb, "complaints", complaintId));
     },
     [isOfficer]
   );
@@ -1087,7 +1119,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         throw new Error("Please enter title, ward/area, and update details.");
       }
 
-      await addDoc(collection(db, "officer_updates"), {
+      const activeDb = requireDb();
+      await addDoc(collection(activeDb, "officer_updates"), {
         title,
         message,
         city: input.city,
@@ -1105,7 +1138,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!isOfficer) {
         throw new Error("Only the authorized Officer can delete updates.");
       }
-      await deleteDoc(doc(db, "officer_updates", updateId));
+      const activeDb = requireDb();
+      await deleteDoc(doc(activeDb, "officer_updates", updateId));
     },
     [isOfficer]
   );
@@ -1137,7 +1171,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         );
       }
 
-      await addDoc(collection(db, "archive_media"), {
+      const activeDb = requireDb();
+      await addDoc(collection(activeDb, "archive_media"), {
         ticketCode,
         title,
         city: input.city,
@@ -1161,13 +1196,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!isOfficer) {
         throw new Error("Only the authorized Officer can remove archive media.");
       }
+      const activeDb = requireDb();
       if (isBuiltIn) {
-        await setDoc(doc(db, "archive_hidden", caseId), {
+        await setDoc(doc(activeDb, "archive_hidden", caseId), {
           hidden: true,
           hiddenAt: serverTimestamp(),
         });
       } else {
-        await deleteDoc(doc(db, "archive_media", caseId));
+        await deleteDoc(doc(activeDb, "archive_media", caseId));
       }
     },
     [isOfficer]
@@ -1178,7 +1214,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (!isOfficer) {
         throw new Error("Only the authorized Officer can restore archive media.");
       }
-      await deleteDoc(doc(db, "archive_hidden", caseId));
+      const activeDb = requireDb();
+      await deleteDoc(doc(activeDb, "archive_hidden", caseId));
     },
     [isOfficer]
   );

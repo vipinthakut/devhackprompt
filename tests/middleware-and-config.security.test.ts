@@ -123,4 +123,21 @@ describe("Security Middleware, HTTP Headers, Firestore Rules & Config Hygiene", 
     assert.ok(gitignore.includes("/data/"));
     assert.ok(gitignore.includes("serviceAccountKey.json"));
   });
+
+  it("initializes firebase.ts safely without throwing when env vars are absent and avoids unguarded auth.useDeviceLanguage calls", async () => {
+    const firebaseMod = await import("@/lib/firebase");
+    assert.equal(firebaseMod.auth, null);
+    assert.equal(firebaseMod.db, null);
+    assert.equal(firebaseMod.isFirebaseConfigured, false);
+
+    const authCtxSource = fs.readFileSync(
+      path.join(ROOT, "src", "context", "AuthContext.tsx"),
+      "utf8"
+    );
+    assert.equal(
+      /\bauth\.useDeviceLanguage\(/.test(authCtxSource),
+      false,
+      "AuthContext must guard auth via requireAuth() before calling useDeviceLanguage()"
+    );
+  });
 });
