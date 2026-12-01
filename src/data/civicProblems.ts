@@ -1,4 +1,4 @@
-import { MpCity } from "@/context/AuthContext";
+import type { MpCity } from "@/context/AuthContext";
 
 export interface CivicProblemType {
   id: string;

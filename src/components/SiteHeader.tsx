@@ -27,7 +27,11 @@ export function SiteHeader({
       : pathname || "/";
 
   return (
-    <header className="pc-top pc-top-sticky">
+    <>
+      <a href="#main-content" className="pc-skip-link">
+        Skip to main content
+      </a>
+      <header className="pc-top pc-top-sticky">
       <div className="pc-brand">
         <Link href="/" className="pc-logo" style={{ textDecoration: "none" }}>
           PC
@@ -45,6 +49,7 @@ export function SiteHeader({
             <Link
               key={item.href}
               href={item.href}
+              aria-current={active ? "page" : undefined}
               className={`pc-console-link ${active ? "active" : ""}`}
             >
               {item.label}
@@ -56,6 +61,7 @@ export function SiteHeader({
         {isOfficer && (
           <Link
             href="/officer"
+            aria-current={cleanPath === "/officer" ? "page" : undefined}
             className={`pc-console-link officer-link ${
               cleanPath === "/officer" ? "active" : ""
             }`}
@@ -118,5 +124,6 @@ export function SiteHeader({
         )}
       </div>
     </header>
+    </>
   );
 }

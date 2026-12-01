@@ -69,6 +69,20 @@ export function PhoneLoginModal({
     return () => window.clearTimeout(timer);
   }, [resendCooldown]);
 
+  useEffect(() => {
+    if (!isLoginModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setError(null);
+        setOtp("");
+        resetOtpFlow();
+        setIsLoginModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isLoginModalOpen, resetOtpFlow, setIsLoginModalOpen]);
+
   if (!isLoginModalOpen) return null;
 
   const citizenFullPhone = mobile.trim().startsWith("+")

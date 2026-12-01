@@ -225,12 +225,13 @@ export default function CitiesPage() {
       <div className="pc-wrap">
         <SiteHeader onActionToast={showToast} />
 
+        <main id="main-content">
         <section className="pc-archive-hero">
           <div>
             <span className="pc-pill pc-pill-blue">
               MADHYA PRADESH WARD MONITOR &amp; GRAPHS
             </span>
-            <h2>Bhopal · Indore · Ujjain · Mandideep City Dashboard</h2>
+            <h1>Bhopal · Indore · Ujjain · Mandideep City Dashboard</h1>
             <p>
               Compare city-wise graphs, Bijli / Naali / Sadak complaint loads,
               30-day paper-closure quality flags, and live Officer ward notices.
@@ -406,6 +407,7 @@ export default function CitiesPage() {
             ))}
           </div>
         </section>
+        </main>
       </div>
 
       <PhoneLoginModal onSuccess={showToast} />

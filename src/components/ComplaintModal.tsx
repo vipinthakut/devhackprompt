@@ -39,6 +39,18 @@ export function ComplaintModal({
     setWard(CITY_AREAS_MAP[defaultComplaintCity][0]);
   }, [defaultComplaintCity]);
 
+  useEffect(() => {
+    if (!isComplaintModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setError(null);
+        setIsComplaintModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isComplaintModalOpen, setIsComplaintModalOpen]);
+
   if (!isComplaintModalOpen) return null;
 
   const handleCityChange = (nextCity: MpCity) => {

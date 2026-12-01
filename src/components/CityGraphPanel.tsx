@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { CitizenComplaint, MpCity } from "@/context/AuthContext";
+import type { CitizenComplaint, MpCity } from "@/context/AuthContext";
 import { CITY_BASELINES, CIVIC_PROBLEMS } from "@/data/civicProblems";
 
 export function CityGraphPanel({
@@ -120,10 +120,21 @@ export function CityGraphPanel({
             return (
               <g
                 key={m.city}
+                role="button"
+                tabIndex={0}
+                aria-label={`${m.city}: ${m.total} total complaints, ${m.resolved} resolved, ${m.flags} paper-closure flags`}
                 style={{ cursor: "pointer" }}
                 onMouseEnter={() => setHoveredCity(m.city)}
                 onMouseLeave={() => setHoveredCity(null)}
+                onFocus={() => setHoveredCity(m.city)}
+                onBlur={() => setHoveredCity(null)}
                 onClick={() => onSelectCity?.(m.city)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectCity?.(m.city);
+                  }
+                }}
               >
                 <rect
                   x={groupX}

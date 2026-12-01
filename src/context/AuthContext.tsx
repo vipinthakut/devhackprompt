@@ -35,7 +35,13 @@ import {
   where,
 } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
-import { checkRateLimit, sanitizePhone, sanitizeText } from "@/lib/security";
+import {
+  checkRateLimit,
+  generateSecureTicketCode,
+  isSafeMediaUrl,
+  sanitizePhone,
+  sanitizeText,
+} from "@/lib/security";
 import {
   COMPLAINT_RECEIVER_EMAIL,
   OFFICER_ALLOWED_PHONE,
@@ -979,8 +985,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           )
         : null;
 
-      const randomSeq = 100 + Math.floor(Math.random() * 899);
-      const ticketCode = `${cityPrefix(input.city)}-${randomSeq}`;
+      const ticketCode = generateSecureTicketCode(cityPrefix(input.city));
       const safeName = sanitizeText(profile.name, 120);
       const safeEmail = sanitizeText(profile.email, 160);
 
@@ -1125,6 +1130,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (!title || !ward || !summary || !afterImage) {
         throw new Error("Please provide title, ward, summary, and an image or video cover.");
+      }
+      if (!isSafeMediaUrl(afterImage) || (beforeImage && !isSafeMediaUrl(beforeImage))) {
+        throw new Error(
+          "Only HTTPS URLs, /media/ assets, or non-SVG image/video uploads are permitted."
+        );
       }
 
       await addDoc(collection(db, "archive_media"), {

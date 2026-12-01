@@ -2,15 +2,13 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { NextRequest, NextResponse } from "next/server";
+import { VALID_WARD_LABELS } from "@/data/wards";
 import {
-  ALLOWED_PHOTO_MIMES,
-  ComplaintFormFields,
-  MAX_PHOTO_BYTES,
-  sanitizePlainText,
-  validateComplaintPayload,
-} from "@/lib/complaintValidation";
+  exceedsContentLength,
+  verifySameOriginCsrf,
+} from "@/lib/backendAuth";
 import {
-  ComplaintDbRow,
+  type ComplaintDbRow,
   encryptMobile,
   ensureUploadsDir,
   findRecentClosedMatch,
@@ -20,11 +18,24 @@ import {
   hashMobile,
   toPublicComplaintRecord,
 } from "@/lib/complaintDb";
-import { checkIpRateLimit } from "@/lib/serverRateLimit";
-import { VALID_WARD_LABELS } from "@/data/wards";
-import { VALID_ISSUE_CATEGORIES } from "@/lib/complaintValidation";
+import {
+  ALLOWED_PHOTO_MIMES,
+  type ComplaintFormFields,
+  MAX_PHOTO_BYTES,
+  sanitizePlainText,
+  VALID_ISSUE_CATEGORIES,
+  validateComplaintPayload,
+} from "@/lib/complaintValidation";
+import { API_NO_STORE_HEADERS } from "@/lib/securityHeaders";
+import {
+  buildRateLimitHeaders,
+  checkIpRateLimit,
+} from "@/lib/serverRateLimit";
 
 export const runtime = "nodejs";
+
+const MAX_JSON_BODY_BYTES = 32 * 1024; // 32 KB
+const MAX_MULTIPART_BODY_BYTES = MAX_PHOTO_BYTES + 1024 * 1024; // 6 MB
 
 function detectImageExtension(buffer: Buffer): ".jpg" | ".png" | null {
   // JPEG magic bytes: FF D8 FF
@@ -53,11 +64,32 @@ function detectImageExtension(buffer: Buffer): ".jpg" | ".png" | null {
   return null;
 }
 
+function mimeMatchesExtension(mime: string, ext: ".jpg" | ".png"): boolean {
+  return (
+    (mime === "image/jpeg" && ext === ".jpg") ||
+    (mime === "image/png" && ext === ".png")
+  );
+}
+
 /**
  * GET /api/complaints?ward=Ward+12&category=Road+%2F+Pothole
  * Non-PII check for recently closed (<= 30 days) complaints in the same ward & category.
  */
 export async function GET(req: NextRequest) {
+  const rl = checkIpRateLimit(req, "get-repeat-check", 60, 15 * 60 * 1000);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      { error: "Too many repeat-check requests. Please try again later." },
+      {
+        status: 429,
+        headers: {
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
+        },
+      }
+    );
+  }
+
   const ward = sanitizePlainText(req.nextUrl.searchParams.get("ward") ?? "", 40);
   const category = sanitizePlainText(
     req.nextUrl.searchParams.get("category") ?? "",
@@ -72,31 +104,65 @@ export async function GET(req: NextRequest) {
         closed_at: null,
         closing_remark: null,
       },
-      { status: 200 }
+      {
+        status: 200,
+        headers: {
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
+        },
+      }
     );
   }
 
-  const db = getComplaintDb();
-  const match = findRecentClosedMatch(db, ward, category);
+  try {
+    const db = getComplaintDb();
+    const match = findRecentClosedMatch(db, ward, category);
 
-  return NextResponse.json(
-    {
-      is_repeat_candidate: Boolean(match),
-      linked_closed_complaint_id: match?.tracking_id ?? null,
-      closed_at: match?.closed_at ?? null,
-      closing_remark: match?.closing_remark ?? null,
-    },
-    { status: 200 }
-  );
+    return NextResponse.json(
+      {
+        is_repeat_candidate: Boolean(match),
+        linked_closed_complaint_id: match?.tracking_id ?? null,
+        closed_at: match?.closed_at ?? null,
+        closing_remark: match?.closing_remark ?? null,
+      },
+      {
+        status: 200,
+        headers: {
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
+        },
+      }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: "Unable to verify recent ward closures right now." },
+      {
+        status: 500,
+        headers: {
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
+        },
+      }
+    );
+  }
 }
 
 /**
  * POST /api/complaints
- * Validates inputs server-side, sanitises text, rate-limits per IP,
- * enforces 24-hour mobile+ward+category duplicate guard, links 30-day closed repeats,
- * encrypts mobile before saving to SQLite, and returns tracking_id.
+ * Enforces same-origin CSRF protection, per-IP rate limiting, payload size caps,
+ * server-side validation & sanitization, magic-byte photo verification,
+ * 24-hour mobile+ward+category duplicate guard, 30-day closed repeat linking,
+ * and AES-256-GCM mobile encryption before saving to SQLite.
  */
 export async function POST(req: NextRequest) {
+  const csrf = verifySameOriginCsrf(req);
+  if (!csrf.valid) {
+    return NextResponse.json(
+      { error: csrf.reason || "Forbidden cross-origin request." },
+      { status: 403, headers: API_NO_STORE_HEADERS }
+    );
+  }
+
   const rl = checkIpRateLimit(req, "post-complaint", 15, 15 * 60 * 1000);
   if (!rl.allowed) {
     return NextResponse.json(
@@ -106,13 +172,32 @@ export async function POST(req: NextRequest) {
       {
         status: 429,
         headers: {
-          "Retry-After": String(rl.retryAfterSec),
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
         },
       }
     );
   }
 
   const contentType = req.headers.get("content-type") ?? "";
+  const isMultipart = contentType.includes("multipart/form-data");
+  const maxBodyBytes = isMultipart
+    ? MAX_MULTIPART_BODY_BYTES
+    : MAX_JSON_BODY_BYTES;
+
+  if (exceedsContentLength(req, maxBodyBytes)) {
+    return NextResponse.json(
+      { error: "Request payload exceeds the allowed size limit." },
+      {
+        status: 413,
+        headers: {
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
+        },
+      }
+    );
+  }
+
   let rawFields: ComplaintFormFields = {
     name: "",
     mobile: "",
@@ -124,7 +209,7 @@ export async function POST(req: NextRequest) {
   let photoFile: File | null = null;
 
   try {
-    if (contentType.includes("multipart/form-data")) {
+    if (isMultipart) {
       const formData = await req.formData();
       rawFields = {
         name: String(formData.get("name") ?? ""),
@@ -139,7 +224,33 @@ export async function POST(req: NextRequest) {
         photoFile = maybePhoto;
       }
     } else {
-      const body = (await req.json()) as Partial<ComplaintFormFields>;
+      const rawText = await req.text();
+      if (Buffer.byteLength(rawText, "utf8") > MAX_JSON_BODY_BYTES) {
+        return NextResponse.json(
+          { error: "Request payload exceeds the allowed size limit." },
+          {
+            status: 413,
+            headers: {
+              ...API_NO_STORE_HEADERS,
+              ...buildRateLimitHeaders(rl),
+            },
+          }
+        );
+      }
+      const parsed = JSON.parse(rawText) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return NextResponse.json(
+          { error: "Invalid request payload. Expected a JSON object." },
+          {
+            status: 400,
+            headers: {
+              ...API_NO_STORE_HEADERS,
+              ...buildRateLimitHeaders(rl),
+            },
+          }
+        );
+      }
+      const body = parsed as Partial<ComplaintFormFields>;
       rawFields = {
         name: String(body.name ?? ""),
         mobile: String(body.mobile ?? ""),
@@ -152,14 +263,20 @@ export async function POST(req: NextRequest) {
   } catch {
     return NextResponse.json(
       { error: "Invalid request payload. Please check your form details." },
-      { status: 400 }
+      {
+        status: 400,
+        headers: {
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
+        },
+      }
     );
   }
 
   const validation = validateComplaintPayload(rawFields);
   const errors = { ...validation.errors };
 
-  // Validate optional photo file
+  // Validate optional photo file (MIME + actual byte length + magic bytes match)
   let photoBuffer: Buffer | null = null;
   let photoExt: ".jpg" | ".png" | null = null;
 
@@ -171,12 +288,16 @@ export async function POST(req: NextRequest) {
     } else {
       const arrayBuf = await photoFile.arrayBuffer();
       const buf = Buffer.from(arrayBuf);
-      const detected = detectImageExtension(buf);
-      if (!detected) {
-        errors.photo = "Invalid image file. Upload a valid JPG or PNG photo.";
+      if (buf.length > MAX_PHOTO_BYTES) {
+        errors.photo = "Photo must be 5 MB or smaller.";
       } else {
-        photoBuffer = buf;
-        photoExt = detected;
+        const detected = detectImageExtension(buf);
+        if (!detected || !mimeMatchesExtension(photoFile.type, detected)) {
+          errors.photo = "Invalid image file. Upload a valid JPG or PNG photo.";
+        } else {
+          photoBuffer = buf;
+          photoExt = detected;
+        }
       }
     }
   }
@@ -187,86 +308,119 @@ export async function POST(req: NextRequest) {
         error: "Please fix the highlighted fields before submitting.",
         errors,
       },
-      { status: 400 }
+      {
+        status: 400,
+        headers: {
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
+        },
+      }
     );
   }
 
-  const { sanitized } = validation;
-  const db = getComplaintDb();
-  const mobileHash = hashMobile(sanitized.mobile);
+  try {
+    const { sanitized } = validation;
+    const db = getComplaintDb();
+    const mobileHash = hashMobile(sanitized.mobile);
 
-  // 24-hour duplicate guard: same mobile + same ward + same category
-  const duplicate = findRecentDuplicate(
-    db,
-    mobileHash,
-    sanitized.ward,
-    sanitized.category
-  );
+    // 24-hour duplicate guard: same mobile + same ward + same category
+    const duplicate = findRecentDuplicate(
+      db,
+      mobileHash,
+      sanitized.ward,
+      sanitized.category
+    );
 
-  if (duplicate) {
+    if (duplicate) {
+      return NextResponse.json(
+        {
+          error: `A complaint from this mobile number for ${sanitized.ward} (${sanitized.category}) was already submitted within the last 24 hours. Please check its status using tracking ID ${duplicate.tracking_id}.`,
+          code: "DUPLICATE_24H",
+          existing_tracking_id: duplicate.tracking_id,
+        },
+        {
+          status: 409,
+          headers: {
+            ...API_NO_STORE_HEADERS,
+            ...buildRateLimitHeaders(rl),
+          },
+        }
+      );
+    }
+
+    // Persist validated photo safely with restrictive permissions
+    let photoUrl: string | null = null;
+    if (photoBuffer && photoExt) {
+      const uploadsDir = ensureUploadsDir();
+      const safeFilename = `${crypto.randomUUID()}${photoExt}`;
+      fs.writeFileSync(path.join(uploadsDir, safeFilename), photoBuffer, {
+        mode: 0o600,
+      });
+      photoUrl = `/api/uploads/${safeFilename}`;
+    }
+
+    // 30-day repeat candidate check (server authoritative)
+    const recentClosed = findRecentClosedMatch(
+      db,
+      sanitized.ward,
+      sanitized.category
+    );
+    const isRepeatCandidate = recentClosed ? 1 : 0;
+    const linkedClosedId = recentClosed ? recentClosed.tracking_id : null;
+
+    const trackingId = generateTrackingId(db);
+    const createdAt = new Date().toISOString();
+    const encryptedMobile = encryptMobile(sanitized.mobile);
+
+    db.prepare(
+      `
+      INSERT INTO complaints (
+        tracking_id, name, mobile, mobile_hash, area, ward, category, description,
+        photo_url, status, is_repeat_candidate, linked_closed_complaint_id,
+        created_at, closed_at, closing_remark
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Received', ?, ?, ?, NULL, NULL)
+    `
+    ).run(
+      trackingId,
+      sanitized.name,
+      encryptedMobile,
+      mobileHash,
+      sanitized.area,
+      sanitized.ward,
+      sanitized.category,
+      sanitized.description,
+      photoUrl,
+      isRepeatCandidate,
+      linkedClosedId,
+      createdAt
+    );
+
+    const inserted = db
+      .prepare("SELECT * FROM complaints WHERE tracking_id = ? LIMIT 1")
+      .get(trackingId) as unknown as ComplaintDbRow;
+
     return NextResponse.json(
       {
-        error: `A complaint from this mobile number for ${sanitized.ward} (${sanitized.category}) was already submitted within the last 24 hours. Please check its status using tracking ID ${duplicate.tracking_id}.`,
-        code: "DUPLICATE_24H",
-        existing_tracking_id: duplicate.tracking_id,
+        complaint: toPublicComplaintRecord(inserted),
       },
-      { status: 409 }
+      {
+        status: 201,
+        headers: {
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
+        },
+      }
+    );
+  } catch {
+    return NextResponse.json(
+      { error: "Unable to save your complaint right now. Please try again." },
+      {
+        status: 500,
+        headers: {
+          ...API_NO_STORE_HEADERS,
+          ...buildRateLimitHeaders(rl),
+        },
+      }
     );
   }
-
-  // Persist validated photo safely
-  let photoUrl: string | null = null;
-  if (photoBuffer && photoExt) {
-    const uploadsDir = ensureUploadsDir();
-    const safeFilename = `${crypto.randomUUID()}${photoExt}`;
-    fs.writeFileSync(path.join(uploadsDir, safeFilename), photoBuffer);
-    photoUrl = `/api/uploads/${safeFilename}`;
-  }
-
-  // 30-day repeat candidate check (server authoritative)
-  const recentClosed = findRecentClosedMatch(
-    db,
-    sanitized.ward,
-    sanitized.category
-  );
-  const isRepeatCandidate = recentClosed ? 1 : 0;
-  const linkedClosedId = recentClosed ? recentClosed.tracking_id : null;
-
-  const trackingId = generateTrackingId(db);
-  const createdAt = new Date().toISOString();
-  const encryptedMobile = encryptMobile(sanitized.mobile);
-
-  db.prepare(
-    `
-    INSERT INTO complaints (
-      tracking_id, name, mobile, mobile_hash, area, ward, category, description,
-      photo_url, status, is_repeat_candidate, linked_closed_complaint_id,
-      created_at, closed_at, closing_remark
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Received', ?, ?, ?, NULL, NULL)
-  `
-  ).run(
-    trackingId,
-    sanitized.name,
-    encryptedMobile,
-    mobileHash,
-    sanitized.area,
-    sanitized.ward,
-    sanitized.category,
-    sanitized.description,
-    photoUrl,
-    isRepeatCandidate,
-    linkedClosedId,
-    createdAt
-  );
-
-  const inserted = db
-    .prepare("SELECT * FROM complaints WHERE tracking_id = ? LIMIT 1")
-    .get(trackingId) as unknown as ComplaintDbRow;
-
-  return NextResponse.json(
-    {
-      complaint: toPublicComplaintRecord(inserted),
-    },
-    { status: 201 }
-  );
 }

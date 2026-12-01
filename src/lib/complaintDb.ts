@@ -3,13 +3,38 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { maskIndianMobile } from "@/lib/complaintValidation";
+import type {
+  ComplaintStatus,
+  PublicComplaintRecord,
+  QualityAnalyticsReport,
+  WardQualitySummary,
+} from "@/lib/complaintTypes";
+
+export type {
+  ComplaintStatus,
+  PublicComplaintRecord,
+  QualityAnalyticsReport,
+  WardQualitySummary,
+};
 
 export const SLA_ESCALATION_DAYS = 10;
-export const OFFICER_ALERT_GMAIL = "v22354563@gmail.com";
+export const REPEAT_WINDOW_DAYS = 30;
+export const DUPLICATE_GUARD_HOURS = 24;
+export const OFFICER_ALERT_GMAIL =
+  process.env.OFFICER_ALERT_GMAIL?.trim() || "v22354563@gmail.com";
 export const CM_HELPLINE_NUMBER = "181";
 export const CM_HELPLINE_PORTAL_URL = "https://cmhelpline.mp.gov.in/";
 
-export type ComplaintStatus = "Received" | "In progress" | "Closed";
+export const VALID_COMPLAINT_STATUSES = new Set<ComplaintStatus>([
+  "Received",
+  "In progress",
+  "Closed",
+]);
+
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const HKDF_SALT = Buffer.from("groundtruth-civic-audit-salt-v1", "utf8");
+const AES_GCM_IV_BYTES = 12;
+const AES_GCM_TAG_BYTES = 16;
 
 export interface ComplaintDbRow {
   id: number;
@@ -34,51 +59,54 @@ export interface ComplaintDbRow {
   cm_helpline_ref: string | null;
 }
 
-export interface PublicComplaintRecord {
-  tracking_id: string;
-  ward: string;
-  area: string;
-  category: string;
-  status: ComplaintStatus;
-  is_repeat_candidate: boolean;
-  linked_closed_complaint_id: string | null;
-  created_at: string;
-  closed_at: string | null;
-  closing_remark: string | null;
-  mobile_masked: string;
-  photo_url: string | null;
-  days_pending: number;
-  sla_days_remaining: number;
-  escalated_10d: boolean;
-  escalated_at: string | null;
-  officer_gmail_alert_sent: boolean;
-  cm_helpline_ref: string | null;
-  cm_helpline_number: string;
-  officer_gmail: string;
+function getDataDir(): string {
+  const configured = process.env.GROUNDTRUTH_DATA_DIR?.trim();
+  return configured ? path.resolve(configured) : path.join(process.cwd(), "data");
 }
 
-const DATA_DIR = path.join(process.cwd(), "data");
-const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
-const DB_PATH = path.join(DATA_DIR, "groundtruth.sqlite");
+function getUploadsDir(): string {
+  return path.join(getDataDir(), "uploads");
+}
 
-function getEncryptionKey(): Buffer {
-  const envKey = process.env.COMPLAINT_CRYPTO_SECRET;
+function getDbPath(): string {
+  return path.join(getDataDir(), "groundtruth.sqlite");
+}
+
+function getMasterSecret(): Buffer {
+  const envKey = process.env.COMPLAINT_CRYPTO_SECRET?.trim();
   if (envKey && envKey.length >= 16) {
-    return crypto.createHash("sha256").update(envKey).digest();
+    return crypto.createHash("sha256").update(envKey, "utf8").digest();
   }
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const keyFile = path.join(DATA_DIR, ".crypto.key");
+  const dataDir = getDataDir();
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const keyFile = path.join(dataDir, ".crypto.key");
   if (!fs.existsSync(keyFile)) {
     const generated = crypto.randomBytes(32).toString("hex");
     fs.writeFileSync(keyFile, generated, { mode: 0o600 });
   }
   const secret = fs.readFileSync(keyFile, "utf8").trim();
-  return crypto.createHash("sha256").update(secret).digest();
+  return crypto.createHash("sha256").update(secret, "utf8").digest();
+}
+
+/**
+ * Derives cryptographically domain-separated subkeys via HKDF-SHA256
+ * so AES-256-GCM encryption and HMAC-SHA256 hashing never reuse the same key.
+ */
+function deriveSubkey(purpose: "aes-256-gcm" | "hmac-sha256"): Buffer {
+  const master = getMasterSecret();
+  const derived = crypto.hkdfSync(
+    "sha256",
+    master,
+    HKDF_SALT,
+    Buffer.from(`groundtruth-${purpose}-v1`, "utf8"),
+    32
+  );
+  return Buffer.from(derived);
 }
 
 export function encryptMobile(mobile10: string): string {
-  const key = getEncryptionKey();
-  const iv = crypto.randomBytes(12);
+  const key = deriveSubkey("aes-256-gcm");
+  const iv = crypto.randomBytes(AES_GCM_IV_BYTES);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([
     cipher.update(mobile10, "utf8"),
@@ -95,10 +123,17 @@ export function decryptMobile(stored: string): string {
   const parts = stored.split(":");
   if (parts.length !== 5) return "";
   try {
-    const key = getEncryptionKey();
+    const key = deriveSubkey("aes-256-gcm");
     const iv = Buffer.from(parts[2], "hex");
     const tag = Buffer.from(parts[3], "hex");
     const ciphertext = Buffer.from(parts[4], "hex");
+    if (
+      iv.length !== AES_GCM_IV_BYTES ||
+      tag.length !== AES_GCM_TAG_BYTES ||
+      ciphertext.length === 0
+    ) {
+      return "";
+    }
     const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([
@@ -112,20 +147,22 @@ export function decryptMobile(stored: string): string {
 }
 
 export function hashMobile(mobile10: string): string {
-  const key = getEncryptionKey();
+  const key = deriveSubkey("hmac-sha256");
   return crypto
     .createHmac("sha256", key)
-    .update(`gt-mobile:${mobile10}`)
+    .update(`gt-mobile:${mobile10}`, "utf8")
     .digest("hex");
 }
 
 export function ensureUploadsDir(): string {
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  return UPLOADS_DIR;
+  const dir = getUploadsDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
 }
 
 declare global {
   var __groundtruthDb: DatabaseSync | undefined;
+  var __groundtruthDbPath: string | undefined;
 }
 
 function ensureEscalationColumns(db: DatabaseSync) {
@@ -152,11 +189,11 @@ function ensureEscalationColumns(db: DatabaseSync) {
   }
 }
 
-function initDatabase(): DatabaseSync {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+function initDatabase(dbPath: string): DatabaseSync {
+  fs.mkdirSync(getDataDir(), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(getUploadsDir(), { recursive: true, mode: 0o700 });
 
-  const db = new DatabaseSync(DB_PATH);
+  const db = new DatabaseSync(dbPath);
   db.exec(`
     PRAGMA journal_mode = WAL;
     CREATE TABLE IF NOT EXISTS complaints (
@@ -197,7 +234,7 @@ function initDatabase(): DatabaseSync {
 
   const now = Date.now();
   const daysAgo = (days: number) =>
-    new Date(now - days * 24 * 60 * 60 * 1000).toISOString();
+    new Date(now - days * MS_PER_DAY).toISOString();
 
   if (countRow.total === 0) {
     const seedStmt = db.prepare(`
@@ -368,10 +405,43 @@ function initDatabase(): DatabaseSync {
 }
 
 export function getComplaintDb(): DatabaseSync {
+  const targetPath = getDbPath();
+  if (
+    globalThis.__groundtruthDb &&
+    globalThis.__groundtruthDbPath !== targetPath
+  ) {
+    resetComplaintDbForTests();
+  }
   if (!globalThis.__groundtruthDb) {
-    globalThis.__groundtruthDb = initDatabase();
+    globalThis.__groundtruthDb = initDatabase(targetPath);
+    globalThis.__groundtruthDbPath = targetPath;
   }
   return globalThis.__groundtruthDb;
+}
+
+/**
+ * Closes and clears the cached SQLite connection (used for isolated test suites).
+ */
+export function resetComplaintDbForTests(): void {
+  if (globalThis.__groundtruthDb) {
+    try {
+      globalThis.__groundtruthDb.close();
+    } catch {
+      // Ignore already-closed handle
+    }
+  }
+  globalThis.__groundtruthDb = undefined;
+  globalThis.__groundtruthDbPath = undefined;
+}
+
+export function checkDatabaseHealth(): boolean {
+  try {
+    const db = getComplaintDb();
+    const row = db.prepare("SELECT 1 AS ok").get() as { ok?: number } | undefined;
+    return row?.ok === 1;
+  } catch {
+    return false;
+  }
 }
 
 export function generateTrackingId(db: DatabaseSync): string {
@@ -398,7 +468,7 @@ export function generateTrackingId(db: DatabaseSync): string {
 export function computeDaysPending(createdAtIso: string): number {
   const createdMs = Date.parse(createdAtIso);
   if (Number.isNaN(createdMs)) return 0;
-  return Math.max(0, Math.floor((Date.now() - createdMs) / (24 * 60 * 60 * 1000)));
+  return Math.max(0, Math.floor((Date.now() - createdMs) / MS_PER_DAY));
 }
 
 async function dispatchOfficerGmailEscalationAlert(params: {
@@ -411,11 +481,18 @@ async function dispatchOfficerGmailEscalationAlert(params: {
   cmHelplineRef: string;
   mobileMasked: string;
 }): Promise<boolean> {
+  if (
+    process.env.NODE_ENV === "test" ||
+    process.env.DISABLE_EXTERNAL_ALERTS === "true"
+  ) {
+    return false;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
     const response = await fetch(
-      `https://formsubmit.co/ajax/${OFFICER_ALERT_GMAIL}`,
+      `https://formsubmit.co/ajax/${encodeURIComponent(OFFICER_ALERT_GMAIL)}`,
       {
         method: "POST",
         headers: {
@@ -424,7 +501,7 @@ async function dispatchOfficerGmailEscalationAlert(params: {
         },
         signal: controller.signal,
         body: JSON.stringify({
-          _subject: `[URGENT 10-DAY SLA ALERT → CM HELPLINE 181] Complaint ${params.trackingId} (${params.ward})`,
+          _subject: `[URGENT 10-DAY SLA ALERT -> CM HELPLINE 181] Complaint ${params.trackingId} (${params.ward})`,
           _template: "table",
           _captcha: "false",
           Alert_Reason: `No response/resolution within ${SLA_ESCALATION_DAYS} days (${params.daysPending} days overdue)`,
@@ -440,17 +517,38 @@ async function dispatchOfficerGmailEscalationAlert(params: {
         }),
       }
     );
-    clearTimeout(timer);
     return response.ok;
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+/**
+ * Lists all open complaints that have crossed the 10-day response SLA.
+ */
+export function listOverdueOpenComplaints(db: DatabaseSync): ComplaintDbRow[] {
+  const cutoffIso = new Date(
+    Date.now() - SLA_ESCALATION_DAYS * MS_PER_DAY
+  ).toISOString();
+
+  return db
+    .prepare(
+      `
+      SELECT * FROM complaints
+      WHERE status != 'Closed'
+        AND created_at <= ?
+      ORDER BY created_at ASC
+    `
+    )
+    .all(cutoffIso) as unknown as ComplaintDbRow[];
 }
 
 /**
  * Checks whether an open complaint has exceeded 10 days with no resolution.
  * If overdue, marks escalated_10d = 1, assigns a CM Helpline 181 reference,
- * and dispatches an escalation alert to Officer Gmail (v22354563@gmail.com).
+ * and dispatches an escalation alert to Officer Gmail.
  */
 export async function evaluateTenDayEscalation(
   db: DatabaseSync,
@@ -504,6 +602,42 @@ export async function evaluateTenDayEscalation(
   };
 }
 
+/**
+ * Updates a complaint's workflow status and closing remark (Officer-authorized operation).
+ */
+export function updateComplaintStatus(
+  db: DatabaseSync,
+  trackingId: string,
+  status: ComplaintStatus,
+  closingRemark: string | null
+): ComplaintDbRow | null {
+  const existing = db
+    .prepare("SELECT * FROM complaints WHERE tracking_id = ? LIMIT 1")
+    .get(trackingId) as unknown as ComplaintDbRow | undefined;
+
+  if (!existing) {
+    return null;
+  }
+
+  const closedAt =
+    status === "Closed" ? existing.closed_at || new Date().toISOString() : null;
+  const finalRemark = status === "Closed" ? closingRemark : null;
+
+  db.prepare(
+    `
+    UPDATE complaints
+    SET status = ?,
+        closed_at = ?,
+        closing_remark = ?
+    WHERE tracking_id = ?
+  `
+  ).run(status, closedAt, finalRemark, trackingId);
+
+  return db
+    .prepare("SELECT * FROM complaints WHERE tracking_id = ? LIMIT 1")
+    .get(trackingId) as unknown as ComplaintDbRow;
+}
+
 export function findRecentClosedMatch(
   db: DatabaseSync,
   ward: string,
@@ -514,7 +648,7 @@ export function findRecentClosedMatch(
   closing_remark: string | null;
 } | null {
   const cutoffIso = new Date(
-    Date.now() - 30 * 24 * 60 * 60 * 1000
+    Date.now() - REPEAT_WINDOW_DAYS * MS_PER_DAY
   ).toISOString();
   const row = db
     .prepare(
@@ -543,7 +677,9 @@ export function findRecentDuplicate(
   ward: string,
   category: string
 ): { tracking_id: string; created_at: string } | null {
-  const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const cutoffIso = new Date(
+    Date.now() - DUPLICATE_GUARD_HOURS * 60 * 60 * 1000
+  ).toISOString();
   const row = db
     .prepare(
       `
@@ -562,6 +698,111 @@ export function findRecentDuplicate(
     | undefined;
 
   return row ?? null;
+}
+
+/**
+ * Computes non-PII server-side resolution quality and 30-day paper-closure metrics.
+ */
+export function getWardQualityAnalytics(
+  db: DatabaseSync,
+  filterWard?: string
+): QualityAnalyticsReport {
+  const rows = (
+    filterWard
+      ? db
+          .prepare(
+            "SELECT ward, category, status, is_repeat_candidate, created_at, escalated_10d FROM complaints WHERE ward = ?"
+          )
+          .all(filterWard)
+      : db
+          .prepare(
+            "SELECT ward, category, status, is_repeat_candidate, created_at, escalated_10d FROM complaints"
+          )
+          .all()
+  ) as unknown as Pick<
+    ComplaintDbRow,
+    | "ward"
+    | "category"
+    | "status"
+    | "is_repeat_candidate"
+    | "created_at"
+    | "escalated_10d"
+  >[];
+
+  let received = 0;
+  let inProgress = 0;
+  let closed = 0;
+  let repeatCandidates = 0;
+  let overdue10d = 0;
+
+  const byCategory: Record<string, number> = {};
+  const wardMap = new Map<string, WardQualitySummary>();
+
+  for (const row of rows) {
+    if (row.status === "Closed") closed++;
+    else if (row.status === "In progress") inProgress++;
+    else received++;
+
+    const isRepeat = Boolean(row.is_repeat_candidate);
+    if (isRepeat) repeatCandidates++;
+
+    const isOverdue =
+      row.status !== "Closed" &&
+      (Boolean(row.escalated_10d) ||
+        computeDaysPending(row.created_at) >= SLA_ESCALATION_DAYS);
+    if (isOverdue) overdue10d++;
+
+    byCategory[row.category] = (byCategory[row.category] ?? 0) + 1;
+
+    const current = wardMap.get(row.ward) ?? {
+      ward: row.ward,
+      total: 0,
+      open: 0,
+      closed: 0,
+      repeat_candidates: 0,
+      overdue_10d: 0,
+      paper_closure_rate_pct: 0,
+    };
+
+    current.total++;
+    if (row.status === "Closed") current.closed++;
+    else current.open++;
+    if (isRepeat) current.repeat_candidates++;
+    if (isOverdue) current.overdue_10d++;
+    wardMap.set(row.ward, current);
+  }
+
+  const wards: WardQualitySummary[] = Array.from(wardMap.values())
+    .map((w) => ({
+      ...w,
+      paper_closure_rate_pct:
+        w.closed > 0
+          ? Math.min(100, Math.round((w.repeat_candidates / w.closed) * 1000) / 10)
+          : 0,
+    }))
+    .sort((a, b) => b.repeat_candidates - a.repeat_candidates || b.total - a.total);
+
+  const paperClosureRatePct =
+    closed > 0
+      ? Math.min(100, Math.round((repeatCandidates / closed) * 1000) / 10)
+      : 0;
+
+  return {
+    generated_at: new Date().toISOString(),
+    sla_days: SLA_ESCALATION_DAYS,
+    repeat_window_days: REPEAT_WINDOW_DAYS,
+    totals: {
+      total_complaints: rows.length,
+      received,
+      in_progress: inProgress,
+      closed,
+      repeat_candidates: repeatCandidates,
+      overdue_10d: overdue10d,
+      paper_closure_rate_pct: paperClosureRatePct,
+    },
+    by_category: byCategory,
+    wards,
+  };
 }
 
 export function toPublicComplaintRecord(

@@ -74,6 +74,7 @@ export default function OfficerDashboardPage() {
   const [closingRemarks, setClosingRemarks] = useState<Record<string, string>>({});
   const [busyEscalation, setBusyEscalation] = useState(false);
   const [escalationSummary, setEscalationSummary] = useState<string | null>(null);
+  const [officerApiKey, setOfficerApiKey] = useState("");
 
   // Local Dash Broadcast Form
   const [updTitle, setUpdTitle] = useState("");
@@ -174,15 +175,20 @@ export default function OfficerDashboardPage() {
     }
   };
 
-  // STRICT ACCESS GATE: Only verified Officer (+918085711318 via Phone OTP) may view this page
-  if (!loadingAuth && !isOfficer) {
+  // STRICT FAIL-CLOSED ACCESS GATE: Never render officer dashboard HTML while auth is loading or unverified
+  if (loadingAuth || !isOfficer) {
     return (
       <div className="pc-root">
         <div className="pc-wrap">
           <SiteHeader onActionToast={showToast} />
+          <main id="main-content">
           <section className="pc-officer-denied">
             <span className="pc-pill pc-pill-red">🔒 RESTRICTED OFFICER DASHBOARD</span>
-            <h2>Authorized Officer Verification Required</h2>
+            <h1>
+              {loadingAuth
+                ? "Verifying Authorized Officer Session..."
+                : "Authorized Officer Verification Required"}
+            </h1>
             <p>
               This control dashboard is accessible strictly to the registered
               Municipal Officer verified by SMS OTP on their authorized mobile
@@ -193,15 +199,19 @@ export default function OfficerDashboardPage() {
               <button
                 type="button"
                 className="pc-btn pc-primary"
+                disabled={loadingAuth}
                 onClick={() => openLoginModal("officer")}
               >
-                🛡️ Login as Authorized Officer (OTP)
+                {loadingAuth
+                  ? "Checking Verification..."
+                  : "🛡️ Login as Authorized Officer (OTP)"}
               </button>
               <Link href="/" className="pc-btn pc-ghost" style={{ textDecoration: "none" }}>
                 ← Return to Home
               </Link>
             </div>
           </section>
+          </main>
         </div>
         <PhoneLoginModal onSuccess={showToast} />
       </div>
@@ -213,12 +223,13 @@ export default function OfficerDashboardPage() {
       <div className="pc-wrap">
         <SiteHeader onActionToast={showToast} />
 
+        <main id="main-content">
         <section className="pc-officer-hero">
           <div>
             <span className="pc-pill pc-pill-red">
               🛡️ VERIFIED OFFICER CONTROL CONSOLE
             </span>
-            <h2>Municipal Officer Command Dashboard</h2>
+            <h1>Municipal Officer Command Dashboard</h1>
             <p>
               Verified Mobile: <b>{profile?.phoneNumber}</b> · Resolve citizen
               complaints, push live local ward updates to citizens, and manage
@@ -267,6 +278,21 @@ export default function OfficerDashboardPage() {
               </p>
             </div>
             <div className="pc-dash-actions">
+              <input
+                type="password"
+                autoComplete="off"
+                aria-label="Officer API key for authenticated SLA sweep"
+                placeholder="Officer API key"
+                value={officerApiKey}
+                onChange={(e) => setOfficerApiKey(e.target.value)}
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: "10px",
+                  border: "1px solid #d5deeb",
+                  fontSize: "13px",
+                  minWidth: "160px",
+                }}
+              />
               <button
                 type="button"
                 className="pc-btn pc-primary pc-btn-sm"
@@ -274,14 +300,28 @@ export default function OfficerDashboardPage() {
                 onClick={async () => {
                   setBusyEscalation(true);
                   try {
+                    const headers: Record<string, string> = {};
+                    if (officerApiKey.trim()) {
+                      headers.Authorization = `Bearer ${officerApiKey.trim()}`;
+                    }
                     const res = await fetch("/api/complaints/escalate", {
                       method: "POST",
+                      headers,
                     });
                     const data = (await res.json()) as {
                       escalated_count?: number;
                       alerts_sent?: number;
                       officer_gmail?: string;
+                      error?: string;
                     };
+                    if (!res.ok) {
+                      const errMsg =
+                        data.error ||
+                        "Officer API key verification required to run the escalation sweep.";
+                      setEscalationSummary(errMsg);
+                      showToast(errMsg);
+                      return;
+                    }
                     const msg = `Checked 10-day SLA: ${data.escalated_count ?? 0} overdue complaint(s) escalated to CM Helpline 181 & alerted ${data.officer_gmail ?? "v22354563@gmail.com"}.`;
                     setEscalationSummary(msg);
                     showToast(msg);
@@ -828,6 +868,7 @@ export default function OfficerDashboardPage() {
             })}
           </div>
         </section>
+        </main>
       </div>
 
       {toast && (

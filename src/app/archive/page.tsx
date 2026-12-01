@@ -81,6 +81,15 @@ function ArchiveVideoModal({
     return () => window.clearInterval(t);
   }, [item, playing]);
 
+  useEffect(() => {
+    if (!item) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [item, onClose]);
+
   if (!item) return null;
 
   const isAfterPhase = sec >= 7;
@@ -281,12 +290,13 @@ export default function ArchivePage() {
       <div className="pc-wrap">
         <SiteHeader onActionToast={showToast} />
 
+        <main id="main-content">
         <section className="pc-archive-hero">
           <div>
             <span className="pc-pill">
               {allActiveCases.length} VERIFIED EVIDENCE RECORDS (2021–2026)
             </span>
-            <h2>Solved Videos &amp; Photos — Bhopal, Indore, Ujjain &amp; Mandideep</h2>
+            <h1>Solved Videos &amp; Photos — Bhopal, Indore, Ujjain &amp; Mandideep</h1>
             <p>
               Inspect archived civic repair records with exact solve time, year,
               city ward details, paper-closure re-fix history, and before/after
@@ -322,6 +332,7 @@ export default function ArchivePage() {
               <button
                 key={c}
                 type="button"
+                aria-pressed={cityFilter === c}
                 onClick={() => setCityFilter(c)}
                 className={`pc-filter-pill ${cityFilter === c ? "active" : ""}`}
               >
@@ -337,6 +348,7 @@ export default function ArchivePage() {
               <button
                 key={String(yr)}
                 type="button"
+                aria-pressed={yearFilter === yr}
                 onClick={() => setYearFilter(yr)}
                 className={`pc-filter-pill ${yearFilter === yr ? "active" : ""}`}
               >
@@ -348,6 +360,7 @@ export default function ArchivePage() {
           <div className="pc-filter-group">
             <button
               type="button"
+              aria-pressed={mediaFilter === "all"}
               onClick={() => setMediaFilter("all")}
               className={`pc-filter-pill ${mediaFilter === "all" ? "active" : ""}`}
             >
@@ -355,6 +368,7 @@ export default function ArchivePage() {
             </button>
             <button
               type="button"
+              aria-pressed={mediaFilter === "video"}
               onClick={() => setMediaFilter("video")}
               className={`pc-filter-pill ${mediaFilter === "video" ? "active" : ""}`}
             >
@@ -362,6 +376,7 @@ export default function ArchivePage() {
             </button>
             <button
               type="button"
+              aria-pressed={mediaFilter === "photo"}
               onClick={() => setMediaFilter("photo")}
               className={`pc-filter-pill ${mediaFilter === "photo" ? "active" : ""}`}
             >
@@ -371,6 +386,7 @@ export default function ArchivePage() {
 
           <input
             type="search"
+            aria-label="Search solved archive records by city, ward, or ticket"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Search Bhopal, Indore, Ujjain, Mandideep..."
@@ -477,6 +493,7 @@ export default function ArchivePage() {
             })
           )}
         </section>
+        </main>
       </div>
 
       <ArchiveVideoModal

@@ -124,10 +124,11 @@ export default function CitizenPortalPage() {
       <div className="pc-wrap">
         <SiteHeader onActionToast={showToast} />
 
+        <main id="main-content">
         <section className="pc-archive-hero">
           <div>
             <span className="pc-pill">CITIZEN PORTAL · OWN REPORTS &amp; LOCAL DASH</span>
-            <h2>User Login · File Complaints &amp; View Officer Updates</h2>
+            <h1>User Login · File Complaints &amp; View Officer Updates</h1>
             <p>
               Report Bijli, Naali ka Pani, Sadak pe Gaddha, Naali Chowk, or
               Safai issues in Bhopal, Indore, Ujjain, and Mandideep. Every
@@ -508,6 +509,7 @@ export default function CitizenPortalPage() {
             )}
           </div>
         </section>
+        </main>
       </div>
 
       <PhoneLoginModal onSuccess={showToast} />

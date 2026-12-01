@@ -1,4 +1,4 @@
-name: Security & Build CI
+name: Security, Test & Build CI
 
 on:
   push:
@@ -31,10 +31,13 @@ jobs:
       - name: ESLint check
         run: npm run lint
 
+      - name: Run unit, API, security & accessibility tests with coverage
+        run: npm run test:coverage
+
       - name: Production audit (high/critical)
         run: npm audit --omit=dev --audit-level=high
 
-      - name: Build static export
+      - name: Build application
         env:
           NEXT_PUBLIC_FIREBASE_API_KEY: "ci-placeholder-api-key"
           NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN: "ci-placeholder.firebaseapp.com"

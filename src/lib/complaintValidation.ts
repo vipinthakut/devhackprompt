@@ -1,4 +1,5 @@
 import { VALID_WARD_LABELS } from "@/data/wards";
+import { sanitizeText } from "@/lib/security";
 
 export const ISSUE_CATEGORIES = [
   "Garbage",
@@ -30,15 +31,11 @@ export type ComplaintFieldErrors = Partial<
 >;
 
 /**
- * Strips HTML tags, control chars, and zero-width characters to protect against XSS and log injection.
+ * Strips HTML tags, stray angle brackets, control chars, and zero-width characters
+ * to protect against XSS and log injection (delegates to shared security sanitizer).
  */
 export function sanitizePlainText(input: string, maxLength: number): string {
-  return input
-    .replace(/<[^>]*>/g, "")
-    .replace(/[\u0000-\u001F\u007F-\u009F\u200B-\u200D\uFEFF]/g, "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxLength);
+  return sanitizeText(input, maxLength);
 }
 
 /**

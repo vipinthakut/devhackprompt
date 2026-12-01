@@ -15,7 +15,7 @@ import {
 import type {
   ComplaintStatus,
   PublicComplaintRecord,
-} from "@/lib/complaintDb";
+} from "@/lib/complaintTypes";
 import { SiteHeader } from "@/components/SiteHeader";
 import { PhoneLoginModal } from "@/components/PhoneLoginModal";
 

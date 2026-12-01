@@ -8,6 +8,10 @@
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
+    "test": "NODE_ENV=test node --import ./tests/register-paths.mjs --test tests/*.test.ts",
+    "test:security": "NODE_ENV=test node --import ./tests/register-paths.mjs --test tests/security.unit.test.ts tests/complaintDb.security.test.ts tests/api.routes.integration.test.ts tests/middleware-and-config.security.test.ts",
+    "test:coverage": "NODE_ENV=test node --import ./tests/register-paths.mjs --test --experimental-test-coverage tests/*.test.ts",
+    "test:e2e": "node --test tests/e2e.live.mjs",
     "firebase:emulate": "npx -y firebase-tools@latest emulators:start --only hosting",
     "firebase:deploy": "npm run build && npx -y firebase-tools@latest deploy --only hosting"
   },

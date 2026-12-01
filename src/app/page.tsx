@@ -270,14 +270,20 @@ export default function HomePage() {
       <div className="pc-wrap">
         <SiteHeader onActionToast={triggerToast} />
 
+        <main id="main-content">
+        <h1 className="pc-sr-only">
+          Paper-Closure Detector — GroundTruth Civic Resolution Quality Intelligence
+        </h1>
         {/* 4-PAGE DISTINCT SLIDE DECK */}
         <section ref={slideDeckRef} className="pc-slide-deck" aria-label="4 Interactive Website Slides">
           <div className="pc-slide-nav-bar">
-            <div className="pc-slide-tabs">
+            <div className="pc-slide-tabs" role="tablist" aria-label="Dashboard presentation slides">
               {SLIDE_META.map((s) => (
                 <button
                   key={s.id}
                   type="button"
+                  role="tab"
+                  aria-selected={activeSlide === s.id}
                   onClick={() => setActiveSlide(s.id)}
                   className={`pc-slide-tab theme-${s.theme} ${
                     activeSlide === s.id ? "active" : ""
@@ -750,6 +756,7 @@ export default function HomePage() {
             </div>
           )}
         </section>
+        </main>
       </div>
 
       <PhoneLoginModal
