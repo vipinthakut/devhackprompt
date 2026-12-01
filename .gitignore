@@ -1,0 +1,16 @@
+node_modules/
+functions/node_modules/
+.next/
+out/
+.firebase/
+.env
+.env.*
+!.env.example
+*-debug.log
+*.pem
+*.key
+serviceAccountKey.json
+.DS_Store
+next-env.d.ts
+*.tsbuildinfo
+/data/

@@ -1,0 +1,468 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Firebase Project: paper-closure-slitch-26 (Paper-Closure Detector)
+//
+// Role / Authority Model:
+//   - Officer identity is enforced strictly via Firebase Auth's verified
+//     JWT phone_number claim (`request.auth.token.phone_number == '+918085711318'`).
+//   - No client-writable Firestore document field may ever grant Officer privileges.
+//
+// This security rules file assumes the following data structures:
+//
+// Collection: users
+// Document ID: {uid} (must match request.auth.uid on write)
+// Fields (exact 7 keys):
+//   - uid: string (required, immutable, 1..128 chars, must equal {uid} and request.auth.uid) - Authenticated user ID
+//   - name: string (required, 1..120 chars) - User display name
+//   - email: string (required, 0..160 chars, empty string or valid email) - Gmail address (PII; owner & officer read only)
+//   - phoneNumber: string (required, empty string or 7..20 chars) - Mobile number (PII; owner & officer read only)
+//   - authProvider: string (required, enum: 'google' | 'phone') - Active sign-in provider
+//   - createdAt: timestamp (required, immutable, must equal request.time on create) - Account record creation timestamp
+//   - lastLoginAt: timestamp (required, must equal request.time on create and update) - Last login/profile sync timestamp
+//
+// Collection: complaints
+// Document ID: {complaintId} (auto-generated or client-generated unique ID)
+// Fields (exact 16 keys):
+//   - ticketCode: string (required, immutable, 3..32 chars) - Human-readable city-prefixed ticket identifier
+//   - userId: string (required, immutable, 1..128 chars, must equal request.auth.uid on create) - Owner UID
+//   - reporterName: string (required, immutable, 1..120 chars) - Reporter display name
+//   - reporterEmail: string (required, immutable, 0..160 chars, empty string or valid email) - Reporter email (PII; owner & officer read only)
+//   - reporterPhone: string (required, immutable, 7..20 chars) - Reporter mobile number (PII; owner & officer read only)
+//   - city: string (required, immutable, enum: 'Bhopal' | 'Indore' | 'Ujjain' | 'Mandideep') - MP city tag
+//   - ward: string (required, immutable, 1..100 chars) - Municipal ward or locality identifier
+//   - category: string (required, immutable, 1..100 chars) - Complaint category (supports bilingual Hindi/English labels)
+//   - description: string (required, immutable, 1..1000 chars) - Detailed complaint description
+//   - status: string (required, enum: 'Open' | 'Resolved') - Current complaint lifecycle status
+//   - closingRemark: string (required, 0..300 chars) - Official closing/resolution remark
+//   - isPaperClosureFlag: bool (required) - Whether flagged as a suspected paper-closure repeat
+//   - repeatOfTicket: string (required, 0..32 chars) - Prior ticketCode if flagged as repeat, else empty string
+//   - daysSincePrevious: int | null (required, null or int in range 0..36500) - Days elapsed since prior ticket
+//   - createdAt: timestamp (required, immutable, must equal request.time on create) - Creation server timestamp
+//   - updatedAt: timestamp (required, must equal request.time on create and update) - Last modification server timestamp
+//
+// Collection: officer_updates
+// Document ID: {updateId} (auto-generated unique ID)
+// Publicly readable local dashboard notices pushed by Officer (ZERO PII; Officer-only create/delete; immutable).
+// Fields (exact 7 keys):
+//   - title: string (required, 1..140 chars) - Notice headline
+//   - message: string (required, 1..800 chars) - Notice body
+//   - city: string (required, enum: 'Bhopal' | 'Indore' | 'Ujjain' | 'Mandideep' | 'All MP') - Target city or statewide
+//   - ward: string (required, 1..100 chars) - Target ward or locality
+//   - category: string (required, 1..100 chars) - Civic issue category
+//   - statusLabel: string (required, 1..40 chars) - Short status badge text
+//   - createdAt: timestamp (required, must equal request.time on create) - Creation server timestamp
+//
+// Collection: archive_media
+// Document ID: {mediaId} (auto-generated unique ID)
+// Publicly readable solved photo/video evidence managed by Officer (ZERO PII; Officer-only create/delete; immutable).
+// Fields (exact 13 keys):
+//   - ticketCode: string (required, 2..32 chars) - Ticket identifier
+//   - title: string (required, 1..160 chars) - Case title
+//   - city: string (required, enum: 'Bhopal' | 'Indore' | 'Ujjain' | 'Mandideep') - MP city
+//   - ward: string (required, 1..100 chars) - Ward or locality
+//   - category: string (required, 1..100 chars) - Civic issue category
+//   - mediaType: string (required, enum: 'photo' | 'video') - Media asset kind
+//   - year: int (required, range 2015..2035) - Resolution year
+//   - solvedDate: string (required, 1..40 chars) - Human-readable solved date label
+//   - solvedDuration: string (required, 1..60 chars) - Resolution turnaround label
+//   - beforeImage: string (required, 1..450000 chars, https:// URL, /media/... path, or image/video data URL) - Before media
+//   - afterImage: string (required, 1..450000 chars, https:// URL, /media/... path, or image/video data URL) - After media
+//   - summary: string (required, 1..600 chars) - Resolution summary
+//   - createdAt: timestamp (required, must equal request.time on create) - Creation server timestamp
+//
+// Collection: archive_hidden
+// Document ID: {caseId} (built-in static archive case identifier)
+// Publicly readable tombstone list for built-in archive items hidden by Officer (ZERO PII; Officer-only create/delete; immutable).
+// Fields (exact 2 keys):
+//   - hidden: bool (required, must equal true) - Hidden flag
+//   - hiddenAt: timestamp (required, must equal request.time on create) - Hidden server timestamp
+//
+// Assumptions:
+//   - Client writes use Firestore serverTimestamp() for createdAt, updatedAt, lastLoginAt, and hiddenAt.
+//   - Citizen queries against `complaints` always include `.where('userId', '==', auth.currentUser.uid)`.
+//   - Officer queries against `users` and `complaints` are authorized strictly via verified Phone OTP for '+918085711318'.
+//   - All PII (email, phoneNumber, reporterEmail, reporterPhone) is isolated in `users` and `complaints` and never exposed publicly.
+//   - Explicitly public collections (`officer_updates`, `archive_media`, `archive_hidden`) strictly exclude PII via exact-key schemas.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the request is made by an authenticated Firebase Auth user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Cryptographic Officer identity check:
+    // ONLY a user authenticated with verified Phone OTP for +918085711318 is an Officer.
+    // Guarding `'phone_number' in request.auth.token` avoids evaluation errors for Google-signed-in citizens.
+    function isOfficer() {
+      return request.auth != null &&
+             'phone_number' in request.auth.token &&
+             request.auth.token.phone_number == '+918085711318';
+    }
+
+    // Check if the authenticated user owns the path-scoped userId
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Check if the authenticated user owns the existing complaint document
+    function isComplaintOwner() {
+      return isAuthenticated() && resource.data.userId == request.auth.uid;
+    }
+
+    // Verify UID field matches authenticated user on create
+    function uidUnchanged() {
+      return request.resource.data.uid == request.auth.uid;
+    }
+
+    // Verify UID field is not modified on update
+    function uidNotModified() {
+      return request.resource.data.uid == resource.data.uid;
+    }
+
+    // Verify all required fields are present in the incoming document
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Verify no extraneous/undefined fields exist in the incoming document
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Verify none of the specified immutable fields are modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate that a field is a string within inclusive [minLen, maxLen] bounds
+    function validStringLength(data, field, minLen, maxLen) {
+      return data[field] is string &&
+             data[field].size() >= minLen &&
+             data[field].size() <= maxLen;
+    }
+
+    // Validate email format
+    function isValidEmail(email) {
+      return email is string &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate optional email (either empty string or valid email within maxLen)
+    function isValidOptionalEmail(val, maxLen) {
+      return val is string &&
+             val.size() <= maxLen &&
+             (val.size() == 0 || isValidEmail(val));
+    }
+
+    // Validate optional phone number (empty string or 7..20 chars)
+    function isValidOptionalPhone(val) {
+      return val is string &&
+             (val.size() == 0 || (val.size() >= 7 && val.size() <= 20));
+    }
+
+    // Validate daysSincePrevious is either null or a non-negative integer within realistic bounds
+    function isValidDaysSincePrevious(val) {
+      return val == null || (val is int && val >= 0 && val <= 36500);
+    }
+
+    // Validate archive media source:
+    // Allows https:// URL, safe relative /media/... path (no '..' traversal),
+    // or compressed non-SVG image/video data URL within 450,000-char DoS cap.
+    function isValidMediaSource(val) {
+      return val is string &&
+             val.size() >= 1 &&
+             val.size() <= 450000 &&
+             (
+               (val.size() > 8 && val.size() <= 8192 && val[0:8] == 'https://') ||
+               (val.size() > 7 &&
+                val.size() <= 500 &&
+                val[0:7] == '/media/' &&
+                val.matches("^/media/[a-zA-Z0-9._/-]+$") &&
+                !val.matches(".*\\.\\..*")) ||
+               (val.size() > 11 &&
+                val[0:11] == 'data:image/' &&
+                !(val.size() >= 14 && val[0:14] == 'data:image/svg')) ||
+               (val.size() > 11 && val[0:11] == 'data:video/')
+             );
+    }
+
+    // ===============================================================
+    // Domain Validators (MUST be called in both create and update)
+    // ===============================================================
+
+    function isValidUser(data, uid) {
+      let allowedFields = [
+        'uid',
+        'name',
+        'email',
+        'phoneNumber',
+        'authProvider',
+        'createdAt',
+        'lastLoginAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             validStringLength(data, 'uid', 1, 128) &&
+             data.uid == uid &&
+             data.uid == request.auth.uid &&
+             validStringLength(data, 'name', 1, 120) &&
+             isValidOptionalEmail(data.email, 160) &&
+             isValidOptionalPhone(data.phoneNumber) &&
+             data.authProvider is string &&
+             data.authProvider in ['google', 'phone'] &&
+             data.createdAt is timestamp &&
+             data.lastLoginAt is timestamp;
+    }
+
+    // Note: Ownership binding for `userId` is enforced per operation:
+    //   - create: `request.resource.data.userId == request.auth.uid`
+    //   - update: `request.resource.data.userId == resource.data.userId` (allows Officer to resolve a citizen's complaint)
+    function isValidComplaint(data) {
+      let allowedFields = [
+        'ticketCode',
+        'userId',
+        'reporterName',
+        'reporterEmail',
+        'reporterPhone',
+        'city',
+        'ward',
+        'category',
+        'description',
+        'status',
+        'closingRemark',
+        'isPaperClosureFlag',
+        'repeatOfTicket',
+        'daysSincePrevious',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             validStringLength(data, 'ticketCode', 3, 32) &&
+             validStringLength(data, 'userId', 1, 128) &&
+             validStringLength(data, 'reporterName', 1, 120) &&
+             isValidOptionalEmail(data.reporterEmail, 160) &&
+             validStringLength(data, 'reporterPhone', 7, 20) &&
+             data.city is string &&
+             data.city in ['Bhopal', 'Indore', 'Ujjain', 'Mandideep'] &&
+             validStringLength(data, 'ward', 1, 100) &&
+             validStringLength(data, 'category', 1, 100) &&
+             validStringLength(data, 'description', 1, 1000) &&
+             data.status is string &&
+             data.status in ['Open', 'Resolved'] &&
+             validStringLength(data, 'closingRemark', 0, 300) &&
+             data.isPaperClosureFlag is bool &&
+             validStringLength(data, 'repeatOfTicket', 0, 32) &&
+             isValidDaysSincePrevious(data.daysSincePrevious) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidOfficerUpdate(data) {
+      let allowedFields = [
+        'title',
+        'message',
+        'city',
+        'ward',
+        'category',
+        'statusLabel',
+        'createdAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             validStringLength(data, 'title', 1, 140) &&
+             validStringLength(data, 'message', 1, 800) &&
+             data.city is string &&
+             data.city in ['Bhopal', 'Indore', 'Ujjain', 'Mandideep', 'All MP'] &&
+             validStringLength(data, 'ward', 1, 100) &&
+             validStringLength(data, 'category', 1, 100) &&
+             validStringLength(data, 'statusLabel', 1, 40) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidArchiveMedia(data) {
+      let allowedFields = [
+        'ticketCode',
+        'title',
+        'city',
+        'ward',
+        'category',
+        'mediaType',
+        'year',
+        'solvedDate',
+        'solvedDuration',
+        'beforeImage',
+        'afterImage',
+        'summary',
+        'createdAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             validStringLength(data, 'ticketCode', 2, 32) &&
+             validStringLength(data, 'title', 1, 160) &&
+             data.city is string &&
+             data.city in ['Bhopal', 'Indore', 'Ujjain', 'Mandideep'] &&
+             validStringLength(data, 'ward', 1, 100) &&
+             validStringLength(data, 'category', 1, 100) &&
+             data.mediaType is string &&
+             data.mediaType in ['photo', 'video'] &&
+             data.year is int &&
+             data.year >= 2015 &&
+             data.year <= 2035 &&
+             validStringLength(data, 'solvedDate', 1, 40) &&
+             validStringLength(data, 'solvedDuration', 1, 60) &&
+             isValidMediaSource(data.beforeImage) &&
+             isValidMediaSource(data.afterImage) &&
+             validStringLength(data, 'summary', 1, 600) &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidArchiveHidden(data) {
+      let allowedFields = [
+        'hidden',
+        'hiddenAt'
+      ];
+      return hasOnlyAllowedFields(allowedFields) &&
+             hasRequiredFields(allowedFields) &&
+             data.hidden is bool &&
+             data.hidden == true &&
+             data.hiddenAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. User profile documents (contains PII: email, phoneNumber)
+    // Owner or Officer can get; Officer can list; owner-only create & update; delete denied.
+    match /users/{uid} {
+      allow get: if isOwner(uid) || isOfficer();
+      allow list: if isOfficer();
+
+      allow create: if isOwner(uid) &&
+                       uidUnchanged() &&
+                       isValidUser(request.resource.data, uid) &&
+                       request.resource.data.createdAt == request.time &&
+                       request.resource.data.lastLoginAt == request.time;
+
+      allow update: if isOwner(uid) &&
+                       uidNotModified() &&
+                       isValidUser(request.resource.data, uid) &&
+                       areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+                       request.resource.data.createdAt == resource.data.createdAt &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                         'name',
+                         'email',
+                         'phoneNumber',
+                         'authProvider',
+                         'lastLoginAt'
+                       ]) &&
+                       request.resource.data.lastLoginAt == request.time;
+
+      allow delete: if false;
+    }
+
+    // 2. Citizen complaint documents (contains PII: reporterEmail, reporterPhone)
+    // Owner or Officer can read and perform restricted status/resolution updates;
+    // any authenticated citizen can create their own complaint; Officer-only delete.
+    match /complaints/{complaintId} {
+      allow read: if isOfficer() || isComplaintOwner();
+
+      allow create: if isAuthenticated() &&
+                       request.resource.data.userId == request.auth.uid &&
+                       isValidComplaint(request.resource.data) &&
+                       request.resource.data.createdAt == request.time &&
+                       request.resource.data.updatedAt == request.time;
+
+      allow update: if (isOfficer() || isComplaintOwner()) &&
+                       isValidComplaint(request.resource.data) &&
+                       areImmutableFieldsUnchanged([
+                         'userId',
+                         'ticketCode',
+                         'reporterName',
+                         'reporterEmail',
+                         'reporterPhone',
+                         'city',
+                         'ward',
+                         'category',
+                         'description',
+                         'createdAt'
+                       ]) &&
+                       request.resource.data.userId == resource.data.userId &&
+                       request.resource.data.ticketCode == resource.data.ticketCode &&
+                       request.resource.data.createdAt == resource.data.createdAt &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                         'status',
+                         'closingRemark',
+                         'isPaperClosureFlag',
+                         'repeatOfTicket',
+                         'daysSincePrevious',
+                         'updatedAt'
+                       ]) &&
+                       request.resource.data.updatedAt == request.time;
+
+      allow delete: if isOfficer();
+    }
+
+    // 3. Public ward status notices pushed by Officer (ZERO PII)
+    // Public read; Officer-only create & delete; updates denied.
+    match /officer_updates/{updateId} {
+      allow read: if true;
+
+      allow create: if isOfficer() &&
+                       isValidOfficerUpdate(request.resource.data) &&
+                       request.resource.data.createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isOfficer();
+    }
+
+    // 4. Public solved photo/video archive managed by Officer (ZERO PII)
+    // Public read; Officer-only create & delete; updates denied.
+    match /archive_media/{mediaId} {
+      allow read: if true;
+
+      allow create: if isOfficer() &&
+                       isValidArchiveMedia(request.resource.data) &&
+                       request.resource.data.createdAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isOfficer();
+    }
+
+    // 5. Built-in archive visibility tombstones managed by Officer (ZERO PII)
+    // Public read; Officer-only create & delete; updates denied.
+    match /archive_hidden/{caseId} {
+      allow read: if true;
+
+      allow create: if isOfficer() &&
+                       isValidArchiveHidden(request.resource.data) &&
+                       request.resource.data.hiddenAt == request.time;
+
+      allow update: if false;
+
+      allow delete: if isOfficer();
+    }
+
+    // ===============================================================
+    // Default Deny Catch-All
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
