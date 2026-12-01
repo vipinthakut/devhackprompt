@@ -1,6 +1,6 @@
-import { getApp, getApps, initializeApp } from "firebase/app";
-import { getAuth } from "firebase/auth";
-import { getFirestore } from "firebase/firestore";
+import { FirebaseApp, getApp, getApps, initializeApp } from "firebase/app";
+import { Auth, getAuth } from "firebase/auth";
+import { Firestore, getFirestore } from "firebase/firestore";
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY ?? "",
@@ -11,11 +11,20 @@ const firebaseConfig = {
   appId: process.env.NEXT_PUBLIC_FIREBASE_APP_ID ?? "",
 };
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(app);
-if (typeof window !== "undefined") {
+const isConfigured = Boolean(firebaseConfig.apiKey && firebaseConfig.projectId);
+
+// Initialize Firebase only in the browser when config is present so static prerendering never throws auth/invalid-api-key.
+const app: FirebaseApp | null =
+  typeof window !== "undefined" && isConfigured
+    ? getApps().length > 0
+      ? getApp()
+      : initializeApp(firebaseConfig)
+    : null;
+
+const auth: Auth = (app ? getAuth(app) : null) as unknown as Auth;
+if (typeof window !== "undefined" && app) {
   auth.useDeviceLanguage();
 }
-const db = getFirestore(app);
+const db: Firestore = (app ? getFirestore(app) : null) as unknown as Firestore;
 
 export { app, auth, db };

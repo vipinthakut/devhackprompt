@@ -514,6 +514,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // Auth state observer
   useEffect(() => {
+    if (!auth) {
+      setLoadingAuth(false);
+      return;
+    }
     const unsubscribe = onAuthStateChanged(auth, async (signedUser) => {
       setUser(signedUser);
       if (!signedUser) {
@@ -585,7 +589,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // Complaints stream: ALL complaints for verified Officer (+918085711318), own complaints only for Citizens
   useEffect(() => {
-    if (!user) return;
+    if (!user || !db) return;
     const q = isOfficer
       ? query(collection(db, "complaints"))
       : query(collection(db, "complaints"), where("userId", "==", user.uid));
@@ -633,6 +637,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // Public stream: Officer Local Dashboard Updates (pushed by Officer for all citizens)
   useEffect(() => {
+    if (!db) return;
     const unsub = onSnapshot(
       collection(db, "officer_updates"),
       (snapshot) => {
@@ -670,6 +675,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // Public stream: Officer-added Archive Media (images & videos)
   useEffect(() => {
+    if (!db) return;
     const unsubMedia = onSnapshot(
       collection(db, "archive_media"),
       (snapshot) => {
